@@ -22,6 +22,7 @@ This first version focuses on the core end-to-end experience:
 - FAISS for vector similarity search.
 - Gemini through `langchain-google-genai` for final answer generation.
 - pytest and FastAPI TestClient for basic backend testing.
+- Docker for containerized local deployment.
 
 ## Project Flow
 
@@ -110,12 +111,44 @@ Run tests:
 pytest
 ```
 
+## Docker
+
+The project includes a `Dockerfile` for running the FastAPI app in a container. The image uses Python 3.11 slim, installs the ML/vector dependencies, copies the project files, and starts Uvicorn on port `8000`.
+
+Build the image:
+
+```bash
+docker build -t pdf-study-assistant:v1 .
+```
+
+Run the container with your `.env` file:
+
+```bash
+docker run --env-file .env -p 8000:8000 pdf-study-assistant:v1
+```
+
+Then open:
+
+```text
+http://127.0.0.1:8000
+```
+
+To keep uploaded PDFs and FAISS indexes after the container stops, mount local folders as volumes:
+
+```bash
+docker run --env-file .env -p 8000:8000 -v "${PWD}/data/uploads:/app/data/uploads" -v "${PWD}/vectorstore/faiss_index:/app/vectorstore/faiss_index" pdf-study-assistant:v1
+```
+
+The `.dockerignore` file excludes the virtual environment, Python caches, `.env`, uploaded PDFs, and generated vector indexes from the Docker build context.
+
 ## Project Structure
 
 ```text
 PDF_Study_Assistant/
+|-- .dockerignore
 |-- app.py
 |-- config.py
+|-- Dockerfile
 |-- requirements.txt
 |-- README.md
 |-- data/
@@ -137,6 +170,8 @@ PDF_Study_Assistant/
 ### Important Files
 
 - `app.py`: FastAPI app, upload endpoint, query endpoint, and UI routing.
+- `Dockerfile`: Container definition for running the app with Uvicorn.
+- `.dockerignore`: Keeps local secrets, caches, uploads, and generated indexes out of Docker builds.
 - `src/ingestion.py`: PDF extraction, text cleaning, and chunk creation.
 - `src/vectorstore.py`: Embedding model setup, FAISS build/load/save/search helpers.
 - `src/rag_pipeline.py`: Main RAG orchestration, prompt formatting, retrieval, chat, and citations.

@@ -1,0 +1,12 @@
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.git/
+.gitignore
+
+.env
+
+data/uploads/*
+vectorstore/faiss_index/*
+vectorstore/test_index/*
