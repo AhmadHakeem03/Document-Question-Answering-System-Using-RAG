@@ -1,18 +1,24 @@
 """
-rag_pipeline.py — Full RAG orchestration for the PDF Study Assistant.
+rag_pipeline.py — Full RAG orchestration for the PDF Study Assistant
+(LangChain version, built with LCEL — LangChain Expression Language).
 
-Uses the NEW google-genai SDK (google-genai >= 1.0.0).
-The old google.generativeai package is deprecated — do not use it.
+Connects:
+  ingestion.py    → Document chunks
+  vectorstore.py  → FAISS store + embeddings (LangChain wrappers)
+  ChatGoogleGenerativeAI → Gemini, via the official langchain-google-genai
+                            integration (wraps the new google-genai SDK
+                            under the hood)
 
-This module connects every component:
-  ingestion.py   → DocumentChunk
-  embedder.py    → Embedder (embed_text, embed_chunks)
-  vectorstore.py → VectorStore (build, save, load, search)
-  Gemini API     → google.genai.Client → generate answer
-
-Two query modes:
-  1. ask(question)  — single-turn, no memory, best for one-off questions
+Two query modes, matching the original design:
+  1. ask(question)  — single-turn, no memory
   2. chat(question) — multi-turn, conversation history kept in memory
+
+Why LCEL instead of a prebuilt chain like ConversationalRetrievalChain:
+  Prebuilt chains hide prompt construction inside the library, which makes
+  it hard to control exactly how excerpts are labeled and cited — and that
+  citation behavior is the core feature of this app. LCEL lets us compose
+  small, transparent pieces (retriever | format | prompt | llm) while still
+  getting LangChain's standard interfaces (retrievers, message history).
 """
 
 import os
@@ -20,12 +26,26 @@ import textwrap
 from dataclasses import dataclass, field
 from dotenv import load_dotenv
 
-import google.genai as genai
-from google.genai import types
+from langchain_core.documents import Document
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langchain_core.runnables import RunnablePassthrough
+from langchain_core.runnables.history import RunnableWithMessageHistory
+from langchain_core.chat_history import InMemoryChatMessageHistory
+from langchain_core.output_parsers import StrOutputParser
+from langchain_google_genai import ChatGoogleGenerativeAI
 
-from ingestion import DocumentChunk, ingest_pdf, ingest_multiple_pdfs
-from embedder import Embedder
-from vectorstore import VectorStore, SearchResult
+from ingestion import ingest_pdf, ingest_multiple_pdfs
+from vectorstore import (
+    get_embeddings,
+    build_vectorstore,
+    add_documents,
+    save_vectorstore,
+    load_vectorstore,
+    vectorstore_exists,
+    get_indexed_sources,
+    search,
+    VECTORSTORE_DIR,
+)
 
 
 # ─────────────────────────────────────────────
@@ -35,8 +55,8 @@ from vectorstore import VectorStore, SearchResult
 load_dotenv()  # reads GEMINI_API_KEY from .env
 
 GEMINI_MODEL    = "gemini-2.5-flash"
-TOP_K_CHUNKS    = 5     # chunks retrieved per query
-MAX_HISTORY     = 6     # max conversation turns kept (each = 1 user + 1 model)
+TOP_K_CHUNKS    = 5
+MAX_HISTORY     = 6     # max conversation turns kept (each = 1 human + 1 ai)
 MAX_CHUNK_CHARS = 600   # truncate long chunks in the prompt to stay focused
 
 SYSTEM_PROMPT = textwrap.dedent("""
@@ -67,15 +87,15 @@ class RAGResponse:
     Everything returned from a single RAG query.
 
     Attributes:
-        answer          : The final generated answer from Gemini.
-        retrieved_chunks: The top-K chunks used to ground the answer.
-        question        : The original user question.
-        sources         : Deduplicated (filename, page_number) tuples, sorted by page.
+        answer            : The final generated answer from Gemini.
+        retrieved_docs    : The (Document, score) pairs used to ground the answer.
+        question          : The original user question.
+        sources           : Deduplicated (filename, page) tuples, sorted by page.
     """
-    answer:           str
-    retrieved_chunks: list[SearchResult]
-    question:         str
-    sources:          list[tuple[str, int]] = field(default_factory=list)
+    answer:         str
+    retrieved_docs: list[tuple[Document, float]]
+    question:       str
+    sources:        list[tuple[str, int]] = field(default_factory=list)
 
     def print_sources(self):
         if not self.sources:
@@ -88,57 +108,33 @@ class RAGResponse:
     def __repr__(self):
         return (
             f"RAGResponse(question='{self.question[:50]}...', "
-            f"chunks_used={len(self.retrieved_chunks)}, "
+            f"chunks_used={len(self.retrieved_docs)}, "
             f"answer_length={len(self.answer)})"
         )
 
 
 # ─────────────────────────────────────────────
-# Gemini client setup (new google-genai SDK)
+# Prompt helpers
 # ─────────────────────────────────────────────
 
-def _init_gemini_client() -> genai.Client:
+def _format_docs(docs: list[Document]) -> str:
     """
-    Initialize the new google-genai Client.
+    Format retrieved Documents into a labelled context block for the prompt.
 
-    The new SDK uses genai.Client(api_key=...) instead of
-    genai.configure() + GenerativeModel(). The Client object is
-    stateless and safe to reuse across all requests.
-
-    Raises:
-        EnvironmentError: If GEMINI_API_KEY is missing from .env
-    """
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        raise EnvironmentError(
-            "GEMINI_API_KEY not found. "
-            "Add it to your .env file: GEMINI_API_KEY=your_key_here"
-        )
-    return genai.Client(api_key=api_key)
-
-
-# ─────────────────────────────────────────────
-# Prompt builders
-# ─────────────────────────────────────────────
-
-def _build_context_block(results: list[SearchResult]) -> str:
-    """
-    Format retrieved chunks into a labelled context block for the prompt.
-
-    Each excerpt is labelled with its source file and page number so
-    Gemini can cite them accurately in its answer.
+    Each excerpt is labelled with its source file and page number — pulled
+    straight from doc.metadata, which ingestion.py attached to every chunk —
+    so Gemini can cite them accurately in its answer.
     """
     lines = ["CONTEXT EXCERPTS:", ""]
 
-    for i, result in enumerate(results, start=1):
-        chunk = result.chunk
-        text  = chunk.text
-
+    for i, doc in enumerate(docs, start=1):
+        text = doc.page_content
         if len(text) > MAX_CHUNK_CHARS:
             text = text[:MAX_CHUNK_CHARS] + "..."
 
         lines.append(
-            f"[Excerpt {i} | Source: {chunk.source}, Page {chunk.page_number}]"
+            f"[Excerpt {i} | Source: {doc.metadata['source']}, "
+            f"Page {doc.metadata['page']}]"
         )
         lines.append(text)
         lines.append("")
@@ -146,24 +142,11 @@ def _build_context_block(results: list[SearchResult]) -> str:
     return "\n".join(lines)
 
 
-def _build_prompt(question: str, context_block: str) -> str:
-    """
-    Assemble the final user prompt: context on top, question at the bottom.
-
-    Why question at the bottom:
-      LLMs attend more strongly to recent content. Placing the question
-      right before the model's turn keeps it in focus while the context
-      block anchors factual grounding above it.
-    """
-    return f"{context_block}\nQUESTION:\n{question}"
-
-
-def _extract_sources(results: list[SearchResult]) -> list[tuple[str, int]]:
-    """Deduplicate and sort (filename, page_number) from retrieved chunks."""
-    seen    = set()
-    sources = []
-    for result in results:
-        key = (result.chunk.source, result.chunk.page_number)
+def _extract_sources(docs: list[Document]) -> list[tuple[str, int]]:
+    """Deduplicate and sort (filename, page) from retrieved documents."""
+    seen, sources = set(), []
+    for doc in docs:
+        key = (doc.metadata["source"], doc.metadata["page"])
         if key not in seen:
             seen.add(key)
             sources.append(key)
@@ -176,7 +159,8 @@ def _extract_sources(results: list[SearchResult]) -> list[tuple[str, int]]:
 
 class RAGPipeline:
     """
-    Orchestrates the full RAG flow: retrieve -> prompt -> generate.
+    Orchestrates the full RAG flow: retrieve -> prompt -> generate,
+    built on LangChain's LCEL runnables.
 
     Quick start:
         pipeline = RAGPipeline()
@@ -192,246 +176,208 @@ class RAGPipeline:
     """
 
     def __init__(self):
-        self._embedder:    Embedder    = Embedder()
-        self._vectorstore: VectorStore = VectorStore()
-        self._client:      genai.Client = _init_gemini_client()
+        self._embeddings = get_embeddings()
+        self._store       = None   # FAISS, set by build_index_* / load_index
+        self._llm = ChatGoogleGenerativeAI(
+            model=GEMINI_MODEL,
+            temperature=0.2,
+            google_api_key=_get_api_key(),
+        )
 
-        # Conversation history stored as google.genai Content objects.
-        # Each Content has a role ("user" or "model") and a list of Parts.
-        self._history: list[types.Content] = []
+        # One InMemoryChatMessageHistory per "session_id". We only ever use
+        # a single session ("default") since this pipeline is single-user,
+        # but RunnableWithMessageHistory requires the session-keyed shape.
+        self._histories: dict[str, InMemoryChatMessageHistory] = {}
+
+        self._prompt = ChatPromptTemplate.from_messages([
+            ("system", SYSTEM_PROMPT),
+            MessagesPlaceholder("history"),
+            ("human", "{input}"),
+        ])
+
+        # Base chain: prompt -> llm -> plain string output
+        base_chain = self._prompt | self._llm | StrOutputParser()
+
+        # Wrap it so LangChain automatically reads/writes message history
+        # for us on every .invoke() call, keyed by session_id.
+        self._chain_with_history = RunnableWithMessageHistory(
+            base_chain,
+            self._get_session_history,
+            input_messages_key="input",
+            history_messages_key="history",
+        )
+
+    def _get_session_history(self, session_id: str) -> InMemoryChatMessageHistory:
+        if session_id not in self._histories:
+            self._histories[session_id] = InMemoryChatMessageHistory()
+        return self._histories[session_id]
 
     # ── Index management ─────────────────────────────────────────────────
 
     def build_index_from_pdf(self, pdf_path: str) -> None:
         """Ingest one PDF, embed all chunks, build and save the FAISS index."""
         print(f"\n[pipeline] Ingesting '{pdf_path}'...")
-        chunks = ingest_pdf(pdf_path)
+        documents = ingest_pdf(pdf_path)
 
-        print(f"[pipeline] Embedding {len(chunks)} chunks...")
-        embeddings = self._embedder.embed_chunks(chunks)
-
-        print("[pipeline] Building FAISS index...")
-        self._vectorstore.build(chunks, embeddings)
-        self._vectorstore.save()
-        print(f"[pipeline] Index ready — {self._vectorstore.size} vectors.\n")
+        self._store = build_vectorstore(documents, self._embeddings)
+        save_vectorstore(self._store)
+        print(f"[pipeline] Index ready — {self._store.index.ntotal} vectors.\n")
 
     def build_index_from_directory(self, pdf_dir: str) -> None:
         """Ingest all PDFs in a folder, embed, build and save the FAISS index."""
         print(f"\n[pipeline] Ingesting all PDFs in '{pdf_dir}'...")
-        chunks = ingest_multiple_pdfs(pdf_dir)
+        documents = ingest_multiple_pdfs(pdf_dir)
 
-        print(f"[pipeline] Embedding {len(chunks)} chunks...")
-        embeddings = self._embedder.embed_chunks(chunks)
-
-        print("[pipeline] Building FAISS index...")
-        self._vectorstore.build(chunks, embeddings)
-        self._vectorstore.save()
-        print(f"[pipeline] Index ready — {self._vectorstore.size} vectors.\n")
+        self._store = build_vectorstore(documents, self._embeddings)
+        save_vectorstore(self._store)
+        print(f"[pipeline] Index ready — {self._store.index.ntotal} vectors.\n")
 
     def add_pdf_to_index(self, pdf_path: str) -> None:
-        """
-        Add one new PDF to an already-loaded index (incremental update).
-        Skips re-embedding documents already in the index.
-        """
-        if self._vectorstore.is_empty:
+        """Add one new PDF to an already-loaded index (incremental update)."""
+        if self._store is None:
             raise RuntimeError(
                 "No index loaded. Call load_index() or build_index_from_pdf() first."
             )
-        pdf_name = pdf_path.split("/")[-1].split("\\")[-1]
-        if self._vectorstore.is_source_indexed(pdf_name):
+
+        pdf_name = os.path.basename(pdf_path)
+        if pdf_name in get_indexed_sources(self._store):
             print(f"[pipeline] '{pdf_name}' is already indexed. Skipping.")
             return
 
-        print(f"[pipeline] Adding '{pdf_name}' to existing index...")
-        chunks     = ingest_pdf(pdf_path)
-        embeddings = self._embedder.embed_chunks(chunks)
-        self._vectorstore.add(chunks, embeddings)
-        self._vectorstore.save()
-        print(f"[pipeline] Done — index now has {self._vectorstore.size} vectors.")
+        documents = ingest_pdf(pdf_path)
+        add_documents(self._store, documents)
+        save_vectorstore(self._store)
+        print(f"[pipeline] Done — index now has {self._store.index.ntotal} vectors.")
 
     def load_index(self) -> None:
-        """
-        Load an existing FAISS index from disk.
-        Call this at the start of every session after the first build.
-        """
-        if not self._vectorstore.exists():
+        """Load an existing FAISS index from disk."""
+        if not vectorstore_exists():
             raise FileNotFoundError(
-                "No saved index found. "
-                "Run build_index_from_pdf() first to create one."
+                "No saved index found. Run build_index_from_pdf() first."
             )
-        self._vectorstore.load()
-        print(f"[pipeline] Index loaded — {self._vectorstore.size} vectors.")
+        self._store = load_vectorstore(VECTORSTORE_DIR, self._embeddings)
 
     # ── Retrieval ────────────────────────────────────────────────────────
 
-    def _retrieve(self, question: str) -> list[SearchResult]:
+    def _retrieve(self, question: str) -> list[tuple[Document, float]]:
         """
-        Embed the question and fetch the top-K most similar chunks.
+        Fetch the top-K most similar chunks to the question.
 
-        The query must be embedded with the same model used for the chunks —
-        both vectors must live in the same semantic space for FAISS similarity
-        to be meaningful.
+        The query is embedded internally by LangChain's similarity_search,
+        using the SAME embeddings object the store was built with — both
+        vectors must live in the same semantic space for similarity to
+        be meaningful.
         """
-        query_vector = self._embedder.embed_text(question)
-        return self._vectorstore.search(query_vector, top_k=TOP_K_CHUNKS)
-
-    # ── Generation (new google-genai SDK) ────────────────────────────────
-
-    def _generate(
-        self,
-        prompt:  str,
-        history: list[types.Content],
-    ) -> str:
-        """
-        Send a prompt to Gemini and return the response text.
-
-        New SDK pattern:
-          client.chats.create(model=..., config=..., history=[...])
-          chat.send_message(prompt)
-
-        The GenerateContentConfig carries:
-          - system_instruction : injected once, not in history
-          - temperature        : 0.2 keeps answers factual and consistent
-
-        Why we cap history at MAX_HISTORY * 2:
-          Each Content object (user + model pair) adds tokens. Capping
-          at 6 turns keeps overhead under ~2,000 tokens per request.
-        """
-        config = types.GenerateContentConfig(
-            system_instruction=SYSTEM_PROMPT,
-            temperature=0.2,
-        )
-
-        # Cap history to avoid bloating the context window
-        capped_history = history[-(MAX_HISTORY * 2):]
-
-        chat = self._client.chats.create(
-            model=GEMINI_MODEL,
-            config=config,
-            history=capped_history,
-        )
-
-        response = chat.send_message(prompt)
-        return response.text
+        if self._store is None:
+            raise RuntimeError("Index is empty. Load or build the index before querying.")
+        return search(self._store, question, top_k=TOP_K_CHUNKS)
 
     # ── Public API ───────────────────────────────────────────────────────
 
     def ask(self, question: str) -> RAGResponse:
         """
         Single-turn RAG query — no conversation memory.
-
         Best for: isolated questions, batch evaluation, testing.
-
-        Flow:
-            question
-              -> embed_text()
-              -> FAISS search (top-K chunks)
-              -> build context block + prompt
-              -> Gemini (no history)
-              -> RAGResponse
         """
-        if self._vectorstore.is_empty:
-            raise RuntimeError(
-                "Index is empty. Load or build the index before querying."
-            )
+        scored_docs   = self._retrieve(question)
+        docs          = [d for d, _ in scored_docs]
+        context_block = _format_docs(docs)
+        prompt_input  = f"{context_block}\nQUESTION:\n{question}"
 
-        results       = self._retrieve(question)
-        context_block = _build_context_block(results)
-        prompt        = _build_prompt(question, context_block)
-        answer        = self._generate(prompt, history=[])
-        sources       = _extract_sources(results)
+        # invoke the base prompt|llm chain directly — no history involved
+        chain  = self._prompt.partial(history=[]) | self._llm | StrOutputParser()
+        answer = chain.invoke({"input": prompt_input})
 
         return RAGResponse(
             answer=answer,
-            retrieved_chunks=results,
+            retrieved_docs=scored_docs,
             question=question,
-            sources=sources,
+            sources=_extract_sources(docs),
         )
 
-    def chat(self, question: str) -> RAGResponse:
+    def chat(self, question: str, session_id: str = "default") -> RAGResponse:
         """
         Multi-turn RAG query with conversation memory.
 
-        Best for: interactive study sessions where follow-up
-        questions should reference previous answers.
-
         Context is retrieved FRESH on every turn based on the current
-        question — it is not pulled from history. This ensures every
-        answer is grounded in the document, not just the conversation.
+        question (not from history) — this keeps every answer grounded
+        in the document rather than drifting based on prior chat turns.
+        The conversation history itself (held by RunnableWithMessageHistory)
+        is still passed to Gemini, so it can resolve follow-ups like
+        "give me an example" using the prior turn's context.
 
-        History stores the full prompt (context + question) as the
-        user turn so Gemini can reference page excerpts in follow-ups.
+        Note: MAX_HISTORY is enforced by trimming self._histories[session_id]
+        after each turn — LangChain's InMemoryChatMessageHistory keeps
+        everything by default, so we cap it manually below.
         """
-        if self._vectorstore.is_empty:
-            raise RuntimeError(
-                "Index is empty. Load or build the index before querying."
-            )
+        scored_docs   = self._retrieve(question)
+        docs          = [d for d, _ in scored_docs]
+        context_block = _format_docs(docs)
+        prompt_input  = f"{context_block}\nQUESTION:\n{question}"
 
-        # Fresh retrieval every turn
-        results       = self._retrieve(question)
-        context_block = _build_context_block(results)
-        prompt        = _build_prompt(question, context_block)
-
-        # Generate with existing history
-        answer = self._generate(prompt, history=self._history)
-
-        # Append this turn to history using new SDK Content/Part types
-        self._history.append(
-            types.Content(role="user",  parts=[types.Part(text=prompt)])
-        )
-        self._history.append(
-            types.Content(role="model", parts=[types.Part(text=answer)])
+        answer = self._chain_with_history.invoke(
+            {"input": prompt_input},
+            config={"configurable": {"session_id": session_id}},
         )
 
-        sources = _extract_sources(results)
+        self._trim_history(session_id)
 
         return RAGResponse(
             answer=answer,
-            retrieved_chunks=results,
+            retrieved_docs=scored_docs,
             question=question,
-            sources=sources,
+            sources=_extract_sources(docs),
         )
 
-    def clear_history(self) -> None:
+    def _trim_history(self, session_id: str) -> None:
+        """Keep only the most recent MAX_HISTORY turns (human+ai pairs)."""
+        history = self._get_session_history(session_id)
+        max_messages = MAX_HISTORY * 2
+        if len(history.messages) > max_messages:
+            history.messages = history.messages[-max_messages:]
+
+    def clear_history(self, session_id: str = "default") -> None:
         """Reset conversation memory. Useful when switching study topics."""
-        self._history = []
+        self._histories[session_id] = InMemoryChatMessageHistory()
         print("[pipeline] Conversation history cleared.")
 
     def status(self) -> dict:
         """Return pipeline state — useful for debugging or a UI status panel."""
+        history = self._histories.get("default")
         return {
-            "index_loaded":    not self._vectorstore.is_empty,
-            "vectors":         self._vectorstore.size,
-            "indexed_sources": self._vectorstore.get_indexed_sources(),
-            "history_turns":   len(self._history) // 2,
+            "index_loaded":    self._store is not None,
+            "vectors":         self._store.index.ntotal if self._store else 0,
+            "indexed_sources": get_indexed_sources(self._store) if self._store else [],
+            "history_turns":   len(history.messages) // 2 if history else 0,
             "gemini_model":    GEMINI_MODEL,
             "top_k":           TOP_K_CHUNKS,
         }
 
 
 # ─────────────────────────────────────────────
-# Convenience factory
+# Helpers
 # ─────────────────────────────────────────────
+
+def _get_api_key() -> str:
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise EnvironmentError(
+            "GEMINI_API_KEY not found. "
+            "Add it to your .env file: GEMINI_API_KEY=your_key_here"
+        )
+    return api_key
+
 
 def create_pipeline(pdf_path: str | None = None) -> RAGPipeline:
     """
     Build or load a RAGPipeline in one call.
 
-    - If a saved index exists on disk  -> loads it (fast path, ~1 second)
+    - If a saved index exists on disk  -> loads it (fast path)
     - If not and pdf_path is given     -> ingests the PDF and builds the index
-
-    Usage:
-        # First run
-        pipeline = create_pipeline("data/uploaded_pdfs/textbook.pdf")
-
-        # All subsequent runs (index already built)
-        pipeline = create_pipeline()
-
-        response = pipeline.ask("Define entropy.")
     """
     pipeline = RAGPipeline()
 
-    if pipeline._vectorstore.exists():
+    if vectorstore_exists():
         pipeline.load_index()
     elif pdf_path:
         pipeline.build_index_from_pdf(pdf_path)
@@ -452,13 +398,13 @@ if __name__ == "__main__":
     import sys
     import json
 
-    print("=== RAG PDF Study Assistant ===\n")
+    print("=== RAG PDF Study Assistant (LangChain) ===\n")
 
     pdf_path = sys.argv[1] if len(sys.argv) > 1 else None
 
     try:
         pipeline = create_pipeline(pdf_path)
-    except (FileNotFoundError, ValueError) as e:
+    except (FileNotFoundError, ValueError, EnvironmentError) as e:
         print(f"[error] {e}")
         print("Usage: python rag_pipeline.py <path_to_pdf>")
         sys.exit(1)
