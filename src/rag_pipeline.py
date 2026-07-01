@@ -70,10 +70,11 @@ SYSTEM_PROMPT = textwrap.dedent("""
        or check a different section."
     3. Always cite the page number(s) your answer came from, like:
        (Source: page 12) or (Sources: pages 4, 17).
-    4. Keep answers clear, structured, and concise.
-    5. For definitions or concepts, explain them in simple terms first,
+    4. Keep answers clear, concise, and plain text.
+    5. Do not use markdown formatting such as bold, bullet markers, or headings.
+    6. For definitions or concepts, explain them in simple terms first,
        then add detail if needed.
-    6. Do not make up facts or use prior training knowledge to fill gaps.
+    7. Do not make up facts or use prior training knowledge to fill gaps.
 """).strip()
 
 

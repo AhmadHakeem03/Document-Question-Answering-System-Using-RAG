@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Reading Room — PDF Study Assistant</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Roboto+Slab:wght@500;700&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600&family=IBM+Plex+Mono:wght@500;600&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --desk: #1e3428;
+    --desk-dark: #14231a;
+    --desk-light: #29472f;
+    --card: #f1e7d0;
+    --card-edge: #e3d6b4;
+    --line: #c9bfa0;
+    --ink: #241d12;
+    --ink-soft: #55503f;
+    --brass: #b8862e;
+    --brass-dark: #8f6a22;
+    --ribbon: #7a2e2e;
+    --ribbon-dark: #5e2222;
+    --rule-blue: #b9c7d6;
+    --shadow: rgba(0,0,0,0.38);
+  }
+
+  *{ box-sizing:border-box; }
+
+  body{
+    margin:0;
+    min-height:100vh;
+    font-family:'Source Serif 4', Georgia, serif;
+    color:var(--ink);
+    background:
+      radial-gradient(ellipse 900px 500px at 30% -10%, rgba(255,222,150,0.16), transparent 60%),
+      repeating-linear-gradient(45deg, rgba(255,255,255,0.015) 0px, rgba(255,255,255,0.015) 1px, transparent 1px, transparent 4px),
+      linear-gradient(180deg, var(--desk-light), var(--desk) 40%, var(--desk-dark));
+    background-attachment: fixed;
+  }
+
+  .eyebrow{
+    font-family:'IBM Plex Mono', monospace;
+    font-size:0.7rem;
+    letter-spacing:0.22em;
+    text-transform:uppercase;
+    color:#d9c98f;
+    opacity:0.85;
+  }
+
+  header.masthead{
+    max-width:1180px;
+    margin:0 auto;
+    padding:2.75rem 1.5rem 1.25rem;
+    text-align:center;
+  }
+  header.masthead h1{
+    font-family:'Roboto Slab', serif;
+    font-weight:700;
+    font-size:clamp(1.9rem, 3.2vw, 2.6rem);
+    color:#f7f0dc;
+    margin:0.35rem 0 0.4rem;
+    letter-spacing:-0.01em;
+  }
+  header.masthead p{
+    color:#b9c9b8;
+    max-width:38ch;
+    margin:0 auto;
+    font-size:0.98rem;
+    line-height:1.5;
+  }
+
+  .desk{
+    max-width:1180px;
+    margin:0 auto;
+    padding:1rem 1.5rem 4rem;
+    display:grid;
+    grid-template-columns: 0.95fr 1.05fr;
+    gap:3rem;
+    align-items:start;
+  }
+
+  /* ---------- INDEX CARD (left) ---------- */
+  .index-card-wrap{ position:relative; padding-top:14px; }
+  .index-card-wrap::before{
+    content:"";
+    position:absolute;
+    inset:14px -10px -14px 10px;
+    background:var(--card-edge);
+    border-radius:4px;
+    transform:rotate(1.4deg);
+    box-shadow:0 18px 30px var(--shadow);
+  }
+  .index-card{
+    position:relative;
+    background:var(--card);
+    border-radius:4px;
+    padding:1.9rem 1.9rem 1.6rem;
+    transform:rotate(-0.7deg);
+    box-shadow:0 22px 40px var(--shadow);
+  }
+  .index-card::before{
+    /* punch holes */
+    content:"";
+    position:absolute;
+    top:14px; left:0; right:0;
+    height:18px;
+    background:
+      radial-gradient(circle, var(--desk-dark) 0 6px, transparent 6.5px) 26px 0/100% 100% no-repeat,
+      radial-gradient(circle, var(--desk-dark) 0 6px, transparent 6.5px) calc(100% - 26px) 0/100% 100% no-repeat;
+  }
+
+  .card-label{
+    font-family:'IBM Plex Mono', monospace;
+    font-size:0.68rem;
+    letter-spacing:0.16em;
+    text-transform:uppercase;
+    color:var(--ink-soft);
+    border-bottom:1px dashed var(--line);
+    padding-bottom:0.6rem;
+    margin:1.6rem 0 1.2rem;
+    display:flex;
+    justify-content:space-between;
+  }
+
+  .field{ margin-bottom:1.1rem; }
+  .field label{
+    display:block;
+    font-family:'Roboto Slab', serif;
+    font-weight:500;
+    font-size:0.92rem;
+    color:var(--ink);
+    margin-bottom:0.45rem;
+  }
+
+  input[type=file]{
+    width:100%;
+    font-family:'IBM Plex Mono', monospace;
+    font-size:0.78rem;
+    color:var(--ink-soft);
+    background:#fffdf6;
+    border:1px solid var(--line);
+    border-radius:3px;
+    padding:0.7rem 0.75rem;
+  }
+  input[type=file]::file-selector-button{
+    font-family:'IBM Plex Mono', monospace;
+    font-size:0.72rem;
+    text-transform:uppercase;
+    letter-spacing:0.05em;
+    background:var(--desk);
+    color:#f1e7d0;
+    border:none;
+    border-radius:2px;
+    padding:0.45rem 0.75rem;
+    margin-right:0.7rem;
+    cursor:pointer;
+  }
+
+  textarea{
+    width:100%;
+    resize:vertical;
+    min-height:96px;
+    font-family:'Source Serif 4', serif;
+    font-size:0.98rem;
+    line-height:1.5;
+    color:var(--ink);
+    background:#fffdf6;
+    border:1px solid var(--line);
+    border-radius:3px;
+    padding:0.75rem 0.85rem;
+  }
+  textarea:focus, input[type=file]:focus{
+    outline:2px solid var(--brass);
+    outline-offset:1px;
+  }
+
+  button{
+    font-family:'IBM Plex Mono', monospace;
+    font-size:0.76rem;
+    text-transform:uppercase;
+    letter-spacing:0.09em;
+    font-weight:600;
+    color:#f6ecd4;
+    background:linear-gradient(180deg, var(--brass), var(--brass-dark));
+    border:none;
+    border-radius:3px;
+    padding:0.7rem 1.1rem;
+    cursor:pointer;
+    box-shadow: 0 2px 0 var(--brass-dark), 0 6px 12px rgba(0,0,0,0.25);
+    transition: transform 0.08s ease;
+  }
+  button:hover{ filter:brightness(1.06); }
+  button:active{
+    transform:translateY(2px);
+    box-shadow: 0 0 0 var(--brass-dark), 0 3px 6px rgba(0,0,0,0.25);
+  }
+  button.stamping{ animation: stamp 0.28s ease; }
+  @keyframes stamp{
+    0%{ transform:scale(1); }
+    40%{ transform:scale(0.94) translateY(2px); }
+    100%{ transform:scale(1); }
+  }
+
+  .stamp-box{
+    margin-top:1.3rem;
+    border:2px solid var(--ribbon);
+    border-radius:2px;
+    padding:0.7rem 0.9rem;
+    font-family:'IBM Plex Mono', monospace;
+    font-size:0.72rem;
+    letter-spacing:0.06em;
+    color:var(--ribbon);
+    text-transform:uppercase;
+    transform:rotate(-1.2deg);
+    opacity:0.55;
+    transition: opacity 0.2s ease, transform 0.2s ease;
+  }
+  .stamp-box.active{
+    opacity:1;
+    transform:rotate(-1.2deg) scale(1.02);
+  }
+  .stamp-box .stamp-title{ font-weight:700; letter-spacing:0.12em; }
+  .stamp-box .stamp-meta{ color:var(--ink-soft); opacity:0.9; text-transform:none; margin-top:0.2rem; letter-spacing:0.02em; }
+
+  /* ---------- NOTEBOOK PAGE (right) ---------- */
+  .notebook-wrap{ position:relative; padding-top:6px; }
+  .notebook{
+    position:relative;
+    background:
+      repeating-linear-gradient(180deg, transparent 0 34px, var(--rule-blue) 34px 35px),
+      var(--card);
+    background-position: 0 3.4rem;
+    border-radius:4px;
+    padding:1.9rem 1.9rem 1.9rem 3.1rem;
+    box-shadow:0 22px 40px var(--shadow);
+    min-height:420px;
+  }
+  .notebook::before{
+    /* red margin rule */
+    content:"";
+    position:absolute;
+    top:0; bottom:0; left:2.35rem;
+    width:1px;
+    background:var(--ribbon);
+    opacity:0.55;
+  }
+
+  .notebook h2{
+    font-family:'Roboto Slab', serif;
+    font-size:1.05rem;
+    margin:0 0 1.1rem;
+    color:var(--ink);
+  }
+
+  .answer-box{
+    font-size:1.02rem;
+    line-height:1.9;
+    color:var(--ink);
+    min-height:140px;
+  }
+  .answer-box.placeholder{ color:var(--ink-soft); font-style:italic; }
+  .answer-box.loading{ color:var(--ink-soft); }
+
+  .sources-heading{
+    font-family:'IBM Plex Mono', monospace;
+    font-size:0.68rem;
+    letter-spacing:0.16em;
+    text-transform:uppercase;
+    color:var(--ink-soft);
+    margin:1.8rem 0 0.8rem;
+    border-top:1px dashed var(--line);
+    padding-top:0.9rem;
+  }
+
+  .sources-list{
+    list-style:none;
+    margin:0;
+    padding:0;
+    display:flex;
+    flex-direction:column;
+    gap:0.5rem;
+  }
+  .sources-list li{
+    font-family:'IBM Plex Mono', monospace;
+    font-size:0.78rem;
+    color:var(--ink-soft);
+    background:#fffdf6;
+    border:1px solid var(--line);
+    border-radius:2px;
+    padding:0.5rem 0.7rem;
+    display:flex;
+    gap:0.6rem;
+  }
+  .sources-list li .tab{
+    color:var(--ribbon);
+    font-weight:600;
+  }
+  .sources-list:empty::after{
+    content:"No citations yet — ask a question to see referenced passages.";
+    font-family:'Source Serif 4', serif;
+    font-style:italic;
+    color:var(--ink-soft);
+    font-size:0.9rem;
+  }
+
+  @media (max-width: 880px){
+    .desk{ grid-template-columns:1fr; padding-bottom:3rem; }
+    .index-card-wrap::before{ display:none; }
+    .index-card, .notebook{ transform:none; }
+  }
+</style>
+</head>
+<body>
+
+  <header class="masthead">
+    <div class="eyebrow">Reading Room · Est. for careful readers</div>
+    <h1>PDF Study Assistant</h1>
+    <p>File a document into the catalog, then ask it anything. Every answer points back to the page it came from.</p>
+  </header>
+
+  <main class="desk">
+
+    <!-- LEFT: index card -->
+    <div class="index-card-wrap">
+      <div class="index-card">
+        <div class="eyebrow" style="color:var(--ink-soft); opacity:1;">Card No. 001</div>
+
+        <form id="upload-form">
+          <div class="card-label"><span>Catalog a document</span><span>Step 1</span></div>
+          <div class="field">
+            <label for="pdf-file">Choose a PDF</label>
+            <input id="pdf-file" name="file" type="file" accept="application/pdf" required />
+          </div>
+          <button type="submit">Build index</button>
+
+          <div class="stamp-box" id="upload-status">
+            <div class="stamp-title">Not yet filed</div>
+            <div class="stamp-meta">Upload a PDF to begin</div>
+          </div>
+        </form>
+
+        <form id="query-form">
+          <div class="card-label"><span>Ask the document</span><span>Step 2</span></div>
+          <div class="field">
+            <label for="question">Your question</label>
+            <textarea id="question" name="question" placeholder="What is the main idea of this document?"></textarea>
+          </div>
+          <button type="submit">Ask</button>
+        </form>
+      </div>
+    </div>
+
+    <!-- RIGHT: notebook page -->
+    <div class="notebook-wrap">
+      <div class="notebook">
+        <h2>Answer</h2>
+        <div id="answer-box" class="answer-box placeholder">Your answer will appear here, in the margins of the page it came from.</div>
+      </div>
+    </div>
+
+  </main>
+
+<script>
+  // ---- Wiring notes for Ahmad ----
+  // This assumes a backend with two JSON endpoints:
+  //   POST /api/upload   (multipart/form-data, field "file")  -> { filename, pages }
+  //   POST /api/query    (JSON { question })                  -> { answer, sources: [{ label, snippet }] }
+  // Adjust the two endpoint paths below to match your FastAPI routes.
+
+  const uploadForm   = document.getElementById('upload-form');
+  const fileInput    = document.getElementById('pdf-file');
+  const uploadStatus = document.getElementById('upload-status');
+
+  const queryForm   = document.getElementById('query-form');
+  const questionEl  = document.getElementById('question');
+  const answerBox   = document.getElementById('answer-box');
+  const sourcesList = document.getElementById('sources-list');
+
+  function stampPulse(btn){
+    btn.classList.remove('stamping');
+    void btn.offsetWidth; // restart animation
+    btn.classList.add('stamping');
+  }
+
+  uploadForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const btn = uploadForm.querySelector('button');
+    stampPulse(btn);
+
+    if (!fileInput.files.length) return;
+    const file = fileInput.files[0];
+
+    uploadStatus.classList.add('active');
+    uploadStatus.innerHTML = `<div class="stamp-title">Filing…</div><div class="stamp-meta">${file.name}</div>`;
+
+    try {
+      const formData = new FormData();
+      formData.append('file', file);
+
+      const res = await fetch('/api/upload', { method: 'POST', body: formData });
+      if (!res.ok) throw new Error('Upload failed');
+      const data = await res.json();
+
+      uploadStatus.innerHTML = `<div class="stamp-title">Filed &amp; indexed</div>
+        <div class="stamp-meta">${data.filename ?? file.name}${data.pages ? ' · ' + data.pages + ' pages' : ''}</div>`;
+    } catch (err) {
+      uploadStatus.innerHTML = `<div class="stamp-title">Could not file document</div>
+        <div class="stamp-meta">${err.message}</div>`;
+    }
+  });
+
+  queryForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const btn = queryForm.querySelector('button');
+    stampPulse(btn);
+
+    const question = questionEl.value.trim();
+    if (!question) return;
+
+    answerBox.className = 'answer-box loading';
+    answerBox.textContent = 'Searching the document…';
+    sourcesList.innerHTML = '';
+
+    try {
+      const res = await fetch('/api/query', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question })
+      });
+      if (!res.ok) throw new Error('Query failed');
+      const data = await res.json();
+
+      answerBox.className = 'answer-box';
+      answerBox.textContent = data.answer ?? 'No answer returned.';
+
+      sourcesList.innerHTML = '';
+      (data.sources ?? []).forEach((src, i) => {
+        const li = document.createElement('li');
+        li.innerHTML = `<span class="tab">§${i + 1}</span><span>${src.label ?? src.snippet ?? ''}</span>`;
+        sourcesList.appendChild(li);
+      });
+    } catch (err) {
+      answerBox.className = 'answer-box';
+      answerBox.textContent = `Could not get an answer: ${err.message}`;
+    }
+  });
+</script>
+
+</body>
+</html>
