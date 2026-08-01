@@ -73,25 +73,80 @@ The chat path keeps a short in-memory conversation history. Retrieval still happ
 
 ## API Overview
 
-- `GET /` renders the main UI.
-- `GET /health` returns a simple health check.
-- `POST /api/upload` accepts a PDF file, indexes it, and stores the active pipeline in app state.
-- `POST /api/query` accepts a question and returns an answer, sources, and pipeline status.
-- `GET /api/status` returns whether an index is currently loaded.
+### `GET /`
+
+Renders the main UI (`templates/index.html`).
+
+### `GET /health`
+
+```json
+{ "status": "ok" }
+```
+
+### `POST /api/upload`
+
+Multipart form upload with a single `file` field. The file must have a `.pdf` extension. The PDF is saved under `data/uploads/`, indexed, and the resulting pipeline becomes the active one.
+
+```json
+{
+  "message": "PDF indexed successfully.",
+  "filename": "notes.pdf",
+  "status": { "index_loaded": true, "vectors": 412, "indexed_sources": ["notes.pdf"], "history_turns": 0, "gemini_model": "...", "top_k": 4 }
+}
+```
+
+Errors: `400` for a non-PDF or a PDF with no extractable text, `500` for a save or indexing failure (for example a missing `GEMINI_API_KEY`).
+
+### `POST /api/query`
+
+```json
+{ "question": "What is the main argument in chapter 2?" }
+```
+
+Response:
+
+```json
+{
+  "answer": "...",
+  "sources": [{ "filename": "notes.pdf", "page": 14 }],
+  "status": { "index_loaded": true, "vectors": 412, "history_turns": 1, "...": "..." }
+}
+```
+
+Errors: `400` for an empty question or when no PDF has been uploaded yet, `500` if answering fails.
+
+### `GET /api/status`
+
+```json
+{ "index_loaded": true, "current_pdf": "notes.pdf", "vectors": 412, "indexed_sources": ["notes.pdf"], "history_turns": 1, "gemini_model": "...", "top_k": 4 }
+```
+
+When nothing is loaded: `{ "index_loaded": false, "current_pdf": null, "vectors": 0 }`.
 
 ## Setup
 
 Create and activate a virtual environment, then install dependencies:
 
 ```bash
+python -m venv venv
+
+# Windows (PowerShell)
+venv\Scripts\activate
+# Windows (Git Bash) / macOS / Linux
+source venv/Scripts/activate   # or: source venv/bin/activate
+
 pip install -r requirements.txt
 ```
 
-Create a `.env` file with your Gemini API key:
+The ML/LangChain packages are installed into this virtual environment, so always run the project with the venv interpreter.
+
+Create a `.env` file in the project root with your Gemini API key:
 
 ```env
 GEMINI_API_KEY=your_key_here
 ```
+
+The key is loaded by `src/rag_pipeline.py` via `python-dotenv`. Without it, constructing `RAGPipeline` raises an `EnvironmentError`, which surfaces as a `500` from `POST /api/upload`.
 
 Run the app:
 
@@ -109,6 +164,17 @@ Run tests:
 
 ```bash
 pytest
+pytest tests/test_app.py::test_health_endpoint   # a single test
+```
+
+### CLI Entry Points
+
+The pipeline modules can be run directly, without the web server:
+
+```bash
+python src/rag_pipeline.py <path.pdf>   # interactive chat against a PDF in the terminal
+python src/ingestion.py <path.pdf>      # inspect text extraction and chunking only
+python src/vectorstore.py               # FAISS build/save/load/search smoke test
 ```
 
 ## Docker
@@ -141,13 +207,20 @@ docker run --env-file .env -p 8000:8000 -v "${PWD}/data/uploads:/app/data/upload
 
 The `.dockerignore` file excludes the virtual environment, Python caches, `.env`, uploaded PDFs, and generated vector indexes from the Docker build context.
 
+## Frontend
+
+The browser interface is a single self-contained file, `templates/index.html`, with its CSS and JavaScript inline. It calls `/api/upload`, `/api/query`, and `/api/status` directly.
+
+- Theming is token-driven through CSS custom properties, with a `:root[data-theme="dark"]` override and a light/dark toggle that persists the choice in `localStorage`.
+- The `sources` returned by `/api/query` are rendered as citation chips showing the filename and page.
+- `static/app.js` still exists in the repo, but the live UI logic is the inline script in the template.
+
 ## Project Structure
 
 ```text
 PDF_Study_Assistant/
 |-- .dockerignore
 |-- app.py
-|-- config.py
 |-- Dockerfile
 |-- requirements.txt
 |-- README.md
@@ -176,19 +249,38 @@ PDF_Study_Assistant/
 - `src/vectorstore.py`: Embedding model setup, FAISS build/load/save/search helpers.
 - `src/rag_pipeline.py`: Main RAG orchestration, prompt formatting, retrieval, chat, and citations.
 - `templates/index.html`: Browser interface for uploading PDFs and asking questions.
-- `static/app.js`: Frontend request handling for upload and query actions.
+- `static/app.js`: Legacy frontend script; the live UI logic is inline in `templates/index.html`.
 - `tests/test_app.py`: Basic health endpoint test.
 
 ## Current Limitations in Version 1
 
 Version 1 proves the basic RAG workflow, but it still has several known limitations:
 
+- Single user, single active document. The pipeline and current filename live on `app.state`, not in a database, so the loaded document is process-global and is lost when the server restarts.
 - No evaluation dataset yet, so quality improvements are hard to measure.
-- No OCR fallback, so scanned PDFs may fail if text cannot be extracted.
+- No OCR fallback. Scanned or image-only PDFs yield no usable text, and ingestion raises a `ValueError` that the upload endpoint returns as a `400`.
 - Chunking is fixed-size and does not yet understand headings, paragraphs, or page structure.
 - Retrieval is similarity-only, which can miss useful chunks that do not appear in the top results.
 - There is no reranking step to choose the best chunks from a larger candidate set.
 - The final answer depends heavily on whatever context retrieval returns.
+
+## Troubleshooting
+
+### App fails to import on Windows with an `xxhash` error
+
+Windows Smart App Control or WDAC can block `xxhash`'s native `_xxhash.pyd`, which crashes app import through the `langchain_core` → `langsmith` → `xxhash` chain. Pull a non-blocked wheel (3.8.1 or newer):
+
+```bash
+pip install --force-reinstall --no-cache-dir xxhash
+```
+
+### `POST /api/upload` returns 500 immediately
+
+Usually a missing or unreadable `.env`. Confirm `GEMINI_API_KEY` is set in a `.env` file in the project root, and that the container was started with `--env-file .env` when running under Docker.
+
+### `POST /api/upload` returns 400 for a valid-looking PDF
+
+The PDF probably has no extractable text layer (a scan or an export of images). There is no OCR fallback in v1.
 
 ## Improvement Plan for Version 1
 
